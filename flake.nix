@@ -12,6 +12,23 @@
       b2n = bun2nix.packages.x86_64-linux.default;
       inherit (pkgs) lib bun;
       inherit (builtins.fromJSON (builtins.readFile ./artifact/package.json)) version;
+      # Standalone reads prerender-manifest.json relative to server.js. Only
+      # that manifest needs private storage; systemd owns the runtime directory.
+      prepareStandalone = ''
+        set -eu
+        runtime=$(${pkgs.coreutils}/bin/mktemp -d "''${RUNTIME_DIRECTORY:-''${TMPDIR:-/tmp}}/capstone.XXXXXXXX")
+        ${pkgs.coreutils}/bin/mkdir "$runtime/.next"
+        ${pkgs.coreutils}/bin/ln -s "$PWD"/{node_modules,package.json,public} "$runtime/"
+        ${pkgs.coreutils}/bin/ln -s "$PWD"/.next/* "$runtime/.next/"
+        ${pkgs.coreutils}/bin/cp server.js "$runtime/"
+        distDir="$runtime/.next" ${bun}/bin/bun --no-install --no-env-file -e '
+          const { generatePreviewKeys } = require("next/dist/build/preview-key-utils");
+          const { distDir } = process.env;
+          const manifest = require("./prerender.json");
+          manifest.preview = await generatePreviewKeys({ distDir, isBuild: false });
+          await Bun.write(distDir + "/prerender-manifest.json", JSON.stringify(manifest));
+        '
+      '';
     in
     {
       formatter.x86_64-linux = pkgs.nixfmt-tree;
@@ -39,6 +56,7 @@
         };
         nativeBuildInputs = [
           b2n.hook
+          pkgs.jq
           pkgs.makeWrapper
         ];
         bunDeps = b2n.fetchBunDeps { bunNix = ./artifact/bun.nix; };
@@ -80,12 +98,21 @@
           cp -r .next/standalone/. "$app"
           cp -r .next/static "$app/.next/"
           cp -r public drizzle migrate.mjs "$app/"
-          # Never publish Next's build-generated preview and action secrets.
-          cp ${./serve.cjs} "$app/serve.cjs"
-          (cd "$app" && bun --no-env-file --no-install serve.cjs --prepare)
+          # Keep the random build secrets out of the store. Fail closed if
+          # this application starts using Server Actions.
+          manifest="$app/.next/prerender-manifest.json"
+          jq 'del(.preview)' "$manifest" > "$app/prerender.json"
+          rm "$manifest"
+          refs="$app/.next/server/server-reference-manifest"
+          jq -e 'if .node == {} and .edge == {} then del(.encryptionKey)
+            else error("Configure Server Action encryption before packaging actions") end' \
+            "$refs.json" > refs.json
+          mv refs.json "$refs.json"
+          jq -r '"self.__RSC_SERVER_MANIFEST=" + (tojson | tojson)' "$refs.json" > "$refs.js"
           makeWrapper ${bun}/bin/bun "$out/bin/capstone" \
             --set HOSTNAME 127.0.0.1 --set-default PORT 3000 --set NEXT_TELEMETRY_DISABLED 1 \
-            --chdir "$app" --add-flags "--no-env-file --no-install $app/serve.cjs"
+            --chdir "$app" --run ${lib.escapeShellArg prepareStandalone} \
+            --add-flags '--no-env-file --no-install "$runtime/server.js"'
           makeWrapper ${bun}/bin/bun "$out/bin/capstone-migrate" \
             --chdir "$app" --add-flags "--no-env-file --no-install $app/migrate.mjs"
           runHook postInstall
